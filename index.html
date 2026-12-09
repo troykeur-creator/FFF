@@ -313,7 +313,7 @@ ${usedTopics.length > 0 ? usedTopics.map((t, i) => `Edition ${i + 1}: ${t}`).joi
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     model: window._fff_model || "claude-sonnet-4-6",
-                    max_tokens: 4000,
+                    max_tokens: 8000,
                     system: SYSTEM_PROMPT,
                     messages: [{ role: "user", content: userContent }],
                 }),
@@ -377,6 +377,31 @@ ${usedTopics.length > 0 ? usedTopics.map((t, i) => `Edition ${i + 1}: ${t}`).joi
                 }
                 return result;
             }
+            // Close a JSON string that was cut off partway through
+            function repairTruncated(str) {
+                const stack = [];
+                let inStr = false, esc = false, lastSafe = -1, safeStack = [];
+                for (let i = 0; i < str.length; i++) {
+                    const ch = str[i];
+                    if (inStr) {
+                        if (esc) esc = false;
+                        else if (ch === "\\") esc = true;
+                        else if (ch === '"') inStr = false;
+                        continue;
+                    }
+                    if (ch === '"') inStr = true;
+                    else if (ch === "{") stack.push("}");
+                    else if (ch === "[") stack.push("]");
+                    else if (ch === "}" || ch === "]") {
+                        stack.pop();
+                        if (stack.length === 0) return str.slice(0, i + 1); // complete JSON — drop trailing prose
+                        lastSafe = i + 1;
+                        safeStack = stack.slice();
+                    }
+                }
+                if (lastSafe < 0) return str;
+                return str.slice(0, lastSafe).replace(/,\s*$/, "") + safeStack.reverse().join("");
+            }
             // Step 3: Remove trailing commas before ] or } (LLMs frequently emit these)
             function stripTrailingCommas(str) {
                 // Remove commas immediately before a closing bracket/brace (with optional whitespace between)
@@ -394,18 +419,27 @@ ${usedTopics.length > 0 ? usedTopics.map((t, i) => `Edition ${i + 1}: ${t}`).joi
                     parsed = JSON.parse(stripped);
                 }
                 catch (e2) {
-                    // Final attempt: Function evaluator (more lenient)
+                    // Final attempt: repair a cut-off response (e.g. hit token limit mid-sources).
+                    // Walks from the first "{" to the end of the text, keeps everything up to the
+                    // last fully closed object/array, then closes whatever is still open.
                     try {
-                        parsed = Function('"use strict"; return (' + jsonStr + ")")();
+                        const start = textBlock.indexOf("{");
+                        const repaired = repairTruncated(stripTrailingCommas(cleanJson(textBlock.slice(start))));
+                        parsed = JSON.parse(stripTrailingCommas(repaired));
                     }
                     catch (e3) {
-                        // Show exactly what broke for debugging
-                        const lines = jsonStr.split("\n");
-                        const badLine = lines[33] || lines[lines.length - 1];
-                        throw new Error("Parse error near: " + badLine.substring(0, 80) + " — Please hit 🔄 Regenerate.");
+                        const truncated = data.stop_reason === "max_tokens";
+                        throw new Error(truncated
+                            ? "The response was cut off before it finished. Please hit Generate again."
+                            : "The response came back malformed (" + e.message + "). Please hit Generate again.");
                     }
                 }
             }
+            // Fill any sections lost to a cut-off response so the page still renders
+            parsed.stories = Array.isArray(parsed.stories) ? parsed.stories : [];
+            parsed.sources = Array.isArray(parsed.sources) ? parsed.sources : [];
+            if (parsed.stories.length === 0)
+                throw new Error("The response didn't include any stories. Please hit Generate again.");
             setContent(parsed);
             if (parsed.stories) {
                 const newTopics = parsed.stories.map(s => s.headline).join("; ");
