@@ -407,9 +407,21 @@ function FraudFactsGenerator() {
         const decoder = new TextDecoder();
         let buffer = "";
         while (true) {
-            let chunk;
-            try { chunk = await reader.read(); }
-            catch (e) { throw new Error("The connection to the server dropped during research. Please try again."); }
+            let chunk, stallTimer;
+            try {
+                // The server sends a heartbeat every 10 seconds; 45 seconds of silence means contact was lost
+                chunk = await Promise.race([
+                    reader.read(),
+                    new Promise((_, reject) => { stallTimer = setTimeout(() => reject(new Error("STALL")), 45000); }),
+                ]);
+            }
+            catch (e) {
+                try { reader.cancel(); } catch (_) { }
+                throw new Error(e.message === "STALL"
+                    ? "Lost contact with the newsletter server (no signal for 45 seconds). Please try again."
+                    : "The connection to the server dropped during research. Please try again.");
+            }
+            finally { clearTimeout(stallTimer); }
             if (chunk.done) break;
             buffer += decoder.decode(chunk.value, { stream: true });
             let sep;
@@ -459,7 +471,7 @@ function FraudFactsGenerator() {
             }
             if (!health)
                 throw new Error("Couldn't reach the newsletter server. Check your connection and try again in a minute. If it keeps happening, open fff-proxy.onrender.com in your browser to check that the server is up.");
-            if (!health.research || (health.research_version || 1) < 3)
+            if (!health.research || (health.research_version || 1) < 4)
                 throw new Error("The newsletter server needs updating before it can research live news. Deploy the new server.js to Render, then try again.");
             logProgress("Choosing the AI model...");
             await resolveModel(); // now resolve best model (server is warm)
