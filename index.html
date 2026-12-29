@@ -110,7 +110,7 @@ SIGN OFF — punchy and memorable, unique each week:
 
 DEDUPLICATION — CRITICAL:
 - The stories[] array must cover DIFFERENT fraud categories each week
-- Do not repeat headline topics, company names, or fraud types already used in the PREVIOUS EDITIONS list provided in the user message
+- Do not repeat stories already covered in the PREVIOUSLY PUBLISHED EDITIONS list provided in the user message
 - If a story topic was covered recently, find a fresher angle or different story
 - The edition_title must be completely different in structure, tone, and theme from previous editions
 - The opening paragraph must start differently each week — vary the sentence structure, angle, and framing
@@ -249,7 +249,20 @@ function parseAge(s) {
     const unit = { minute: 6e4, hour: 36e5, day: 864e5, week: 6048e5, month: 2592e6, year: 31536e6 }[m[2].toLowerCase()];
     return Date.now() - parseInt(m[1], 10) * unit;
 }
-function validateEdition(parsed, research) {
+// A published edition's stories and article links, so later editions never reuse them
+function publishedRecord(editionNum, content, date) {
+    const c = content || {};
+    return {
+        editionNum: String(editionNum),
+        date: date || new Date().toISOString(),
+        headlines: (c.stories || []).map(s => s && s.headline).filter(Boolean),
+        urls: (c.sources || []).map(s => s && s.article_url).filter(Boolean),
+    };
+}
+const MIN_STORIES = 3, MAX_STORIES = 5;
+function validateEdition(parsed, research, excludeUrls) {
+    const excluded = {};
+    (excludeUrls || []).forEach(u => urlKeys(u).forEach(k => { excluded[k] = true; }));
     const seen = {};
     (research.results || []).concat(research.citations || []).forEach(r => {
         urlKeys(r.url).forEach(k => { if (!seen[k] || (!seen[k].page_age && r.page_age)) seen[k] = r; });
@@ -261,6 +274,7 @@ function validateEdition(parsed, research) {
     (parsed.sources || []).forEach((s, i) => {
         const hit = urlKeys(s && s.article_url).map(k => seen[k]).filter(Boolean)[0];
         if (!hit) { removed.push({ name: (s && s.name) || "Unknown", reason: "link not found in this week's search results" }); return; }
+        if (urlKeys(hit.url).some(k => excluded[k])) { removed.push({ name: s.name, reason: "already used in a published edition" }); return; }
         if (!isApprovedHost(hit.url)) { removed.push({ name: s.name, reason: "not an approved outlet" }); return; }
         const t = parseAge(hit.page_age);
         if (t && t < cutoff) { removed.push({ name: s.name, reason: "older than " + MAX_SOURCE_AGE_DAYS + " days" }); return; }
@@ -281,6 +295,8 @@ function validateEdition(parsed, research) {
         refs: (Array.isArray(st.refs) ? st.refs : []).map(n => remap[parseInt(n, 10)]).filter(Boolean),
     }));
     stories = stories.filter(st => { if (st.refs.length) return true; removedStories.push(st.headline || "Untitled story"); return false; });
+    let trimmed = [];
+    if (stories.length > MAX_STORIES) { trimmed = stories.slice(MAX_STORIES).map(st => st.headline || "Untitled story"); stories = stories.slice(0, MAX_STORIES); }
     // Drop sources no remaining story cites, and renumber in order
     const used = {};
     stories.forEach(st => st.refs.forEach(n => { used[n] = true; }));
@@ -294,6 +310,7 @@ function validateEdition(parsed, research) {
         verifiedSources: finalSources.length,
         removedSources: removed,
         removedStories: removedStories,
+        trimmedStories: trimmed,
         searches: (research.queries || []).length,
         undated: finalSources.filter(s => !s.date).map(s => s.name),
         timings: research.timings || null,
@@ -319,7 +336,8 @@ function FraudFactsGenerator() {
     const [weekLabel, setWeekLabel] = useState("");
     const [editionNum, setEditionNum] = useState("28");
     const [copied, setCopied] = useState(false);
-    const [usedTopics, setUsedTopics] = useState([]);
+    const [published, setPublished] = useState([]);
+    const [publishedMsg, setPublishedMsg] = useState("");
     const [history, setHistory] = useState([]);
     const [showHistory, setShowHistory] = useState(false);
     const [historyView, setHistoryView] = useState(null);
@@ -336,15 +354,26 @@ function FraudFactsGenerator() {
         const year = now.getFullYear();
         setWeekLabel(`Week of ${month} ${day}, ${year}`);
         try {
-            const savedTopics = localStorage.getItem("fff_used_topics");
-            if (savedTopics)
-                setUsedTopics(JSON.parse(savedTopics));
             const savedEdition = localStorage.getItem("fff_edition_num");
             if (savedEdition)
                 setEditionNum(savedEdition);
             const savedHistory = localStorage.getItem("fff_history");
-            if (savedHistory)
-                setHistory(JSON.parse(savedHistory));
+            const hist = savedHistory ? JSON.parse(savedHistory) : [];
+            setHistory(hist);
+            const savedPublished = localStorage.getItem("fff_published");
+            if (savedPublished) {
+                setPublished(JSON.parse(savedPublished));
+            } else {
+                // First run of this version: editions numbered below the current one were already sent out
+                const current = parseInt(savedEdition || "0", 10);
+                const latestPerEdition = {};
+                hist.forEach(h => { const n = parseInt(h.editionNum, 10); if (n && n < current && !latestPerEdition[n]) latestPerEdition[n] = h; });
+                const seeded = Object.keys(latestPerEdition).map(Number).sort((a, b) => a - b).slice(-12)
+                    .map(n => publishedRecord(n, latestPerEdition[n].content, latestPerEdition[n].date));
+                setPublished(seeded);
+                localStorage.setItem("fff_published", JSON.stringify(seeded));
+                localStorage.removeItem("fff_used_topics"); // old list also counted unsent drafts
+            }
         }
         catch (e) { }
     }, []);
@@ -471,7 +500,7 @@ function FraudFactsGenerator() {
             }
             if (!health)
                 throw new Error("Couldn't reach the newsletter server. Check your connection and try again in a minute. If it keeps happening, open fff-proxy.onrender.com in your browser to check that the server is up.");
-            if (!health.research || (health.research_version || 1) < 4)
+            if (!health.research || (health.research_version || 1) < 7)
                 throw new Error("The newsletter server needs updating before it can research live news. Deploy the new server.js to Render, then try again.");
             logProgress("Choosing the AI model...");
             await resolveModel(); // now resolve best model (server is warm)
@@ -510,11 +539,13 @@ SELECTION RULES — apply in order:
 1. Always include at least 1-2 identity fraud or ATO stories when the notes have them — this is the top priority
 2. Always prioritize stories involving peer retailers (home improvement, big box, large e-commerce)
 3. US stories are primary; include Canadian stories only when they involve a major Canadian retailer (Canadian Tire, Loblaw, Lowe's Canada, Walmart Canada, Home Hardware), a cross-border fraud trend affecting US retail, or a Canadian LE action with direct US implications
-4. Select 4-5 stories spanning at least 3 different fraud categories — fewer if the notes don't support more
+4. Select 3-5 stories (never fewer than 3, never more than 5), spanning at least 3 different fraud categories where the notes allow
 5. When choosing between equal stories, always pick peer retailer story first, then identity fraud, over generic fraud news
 
-PREVIOUS EDITIONS — do NOT repeat these topics:
-${usedTopics.length > 0 ? usedTopics.map((t, i) => `Edition ${i + 1}: ${t}`).join("\n") : "None yet — this is the first edition."}`;
+PREVIOUSLY PUBLISHED EDITIONS — do NOT repeat these stories:
+${published.length > 0 ? published.slice(-8).map(p => `Edition #${p.editionNum}: ${p.headlines.join("; ")}`).join("\n") : "None recorded yet."}`;
+            // Articles already sent out in a published edition are never reused
+            const publishedUrls = [].concat(...published.map(p => p.urls || []));
             // Research runs on the fast model; the edition is written by the main model
             const avail = window._fff_available || [];
             const researchModel = ["claude-haiku-5-5", "claude-haiku-4-5"].map(id => avail.find(a => a === id || a.indexOf(id + "-") === 0)).filter(Boolean)[0]
@@ -531,6 +562,7 @@ ${usedTopics.length > 0 ? usedTopics.map((t, i) => `Edition ${i + 1}: ${t}`).joi
                     research_system: researchSystem,
                     categories: CATEGORY_SEARCHES,
                     allowed_domains: ALLOWED_DOMAINS,
+                    exclude_urls: publishedUrls,
                     searches_per_category: 2,
                 }),
                 signal: AbortSignal.timeout(420000), // 7-min safety limit (server stops research at 2 min and writing at 3 min)
@@ -674,20 +706,11 @@ ${usedTopics.length > 0 ? usedTopics.map((t, i) => `Edition ${i + 1}: ${t}`).joi
             if (parsed.stories.length === 0)
                 throw new Error("The response didn't include any stories. Please hit Generate again.");
             // Keep only sources that match a real search result; drop stories left with none
-            validateEdition(parsed, research);
-            if (parsed.stories.length === 0)
-                throw new Error("None of this week's stories could be verified against the live search results, so nothing was published. Please hit Generate again.");
+            validateEdition(parsed, research, publishedUrls);
+            if (parsed.stories.length < MIN_STORIES)
+                throw new Error("Only " + parsed.stories.length + " " + (parsed.stories.length === 1 ? "story" : "stories") + " passed verification, below the " + MIN_STORIES + "-story minimum, so this draft was discarded. Please hit Generate again.");
             setContent(parsed);
             if (parsed.stories) {
-                const newTopics = parsed.stories.map(s => s.headline).join("; ");
-                setUsedTopics(prev => {
-                    const updated = [...prev.slice(-7), newTopics];
-                    try {
-                        localStorage.setItem("fff_used_topics", JSON.stringify(updated));
-                    }
-                    catch (e) { }
-                    return updated;
-                });
                 // Edition number is manually controlled — do not auto-increment
                 try {
                     localStorage.setItem("fff_edition_num", editionNum);
@@ -832,6 +855,7 @@ ${usedTopics.length > 0 ? usedTopics.map((t, i) => `Edition ${i + 1}: ${t}`).joi
     function savePdf() {
         if (!content)
             return;
+        markPublished();
         const catColors = categories; // reuse module-level categories map
         const sh = (content.stories || []).map(s => {
             const c = catColors[s.category] || "#555";
@@ -865,9 +889,23 @@ ${usedTopics.length > 0 ? usedTopics.map((t, i) => `Edition ${i + 1}: ${t}`).joi
             iframe.onload = () => { iframe.contentWindow.focus(); iframe.contentWindow.print(); setTimeout(() => { document.body.removeChild(iframe); URL.revokeObjectURL(url); }, 5000); };
         }
     }
+    // Exporting to email or PDF is what publishes an edition
+    function markPublished() {
+        if (!content)
+            return;
+        const rec = publishedRecord(editionNum, content);
+        setPublished(prev => {
+            const updated = prev.filter(p => String(p.editionNum) !== String(editionNum)).concat([rec]).slice(-12);
+            try { localStorage.setItem("fff_published", JSON.stringify(updated)); } catch (e) { }
+            return updated;
+        });
+        setPublishedMsg("\u2705 Edition #" + editionNum + " marked as published \u2014 its " + rec.urls.length + " source articles won't be used again.");
+        setTimeout(() => setPublishedMsg(""), 8000);
+    }
     function copyEmail() {
         if (!content)
             return;
+        markPublished();
         const html = buildEmailHtml();
         try {
             const blob = new Blob([html], { type: "text/html" });
@@ -952,7 +990,7 @@ ${usedTopics.length > 0 ? usedTopics.map((t, i) => `Edition ${i + 1}: ${t}`).joi
                 content._verification && (() => {
                     const v = content._verification;
                     const few = (content.stories || []).length < 3;
-                    const removedCount = v.removedSources.length + v.removedStories.length;
+                    const removedCount = v.removedSources.length + v.removedStories.length + (v.trimmedStories || []).length;
                     return React.createElement("div", { style: { background: few ? "#2a2008" : "#0f2416", border: "1px solid " + (few ? "#6b5a1a" : "#1f5a32"), borderRadius: "6px", padding: "14px 18px", marginBottom: "24px", fontFamily: "Arial,sans-serif", fontSize: "13px", lineHeight: "1.6", color: few ? "#f5d77a" : "#8fd9a8" } },
                         React.createElement("div", { style: { fontWeight: "bold", marginBottom: "4px" } },
                             (few ? "\u26A0\uFE0F Only " + (content.stories || []).length + " stories could be verified this week" : "\u2705 Every source verified against live search results")),
@@ -961,7 +999,7 @@ ${usedTopics.length > 0 ? usedTopics.map((t, i) => `Edition ${i + 1}: ${t}`).joi
                             "No publish date in the search results for: " + v.undated.join(", ") + " \u2014 the link is real, but confirm the date before sending."),
                         removedCount > 0 && React.createElement("div", { style: { marginTop: "6px", color: "#b8b3aa" } },
                             "Removed before you saw it: " +
-                            v.removedSources.map(r => r.name + " (" + r.reason + ")").concat(v.removedStories.map(h => "story \u201C" + h + "\u201D (no verified source)")).join("; ")),
+                            v.removedSources.map(r => r.name + " (" + r.reason + ")").concat(v.removedStories.map(h => "story \u201C" + h + "\u201D (no verified source)")).concat((v.trimmedStories || []).map(h => "story \u201C" + h + "\u201D (over the 5-story maximum)")).join("; ")),
                         React.createElement("div", { style: { marginTop: "6px", color: "#777", fontSize: "11px" } }, "Shown in the app only \u2014 not included in the email or PDF."));
                 })(),
                 React.createElement("div", { style: { borderLeft: "4px solid #f96302", paddingLeft: "20px", marginBottom: "32px" } },
@@ -1008,6 +1046,7 @@ ${usedTopics.length > 0 ? usedTopics.map((t, i) => `Edition ${i + 1}: ${t}`).joi
                             })
                           )
                         : React.createElement("div", { style: { fontFamily: "Arial,sans-serif", fontSize: "12px", color: "#555" } }, "KrebsOnSecurity · Dark Reading · FBI IC3 · FTC.gov · BankInfoSecurity")),
+                publishedMsg && React.createElement("div", { style: { background: "#0f2416", border: "1px solid #1f5a32", borderRadius: "6px", padding: "10px 14px", marginBottom: "12px", color: "#8fd9a8", fontFamily: "Arial,sans-serif", fontSize: "13px" } }, publishedMsg),
                 React.createElement("div", { className: "fff-actions", style: { display: "flex", gap: "12px", flexWrap: "wrap" } },
                     React.createElement("button", { onClick: copyEmail, style: { background: copied ? "#065f46" : "#1a1a1a", color: copied ? "#6ee7b7" : "#f0ede6", border: `1px solid ${copied ? "#065f46" : "#333"}`, padding: "12px 22px", borderRadius: "6px", fontSize: "14px", fontFamily: "Arial,sans-serif", cursor: "pointer", transition: "all 0.2s" } }, copied ? "✓ Copied!" : "📋 Copy as Email"),
                     React.createElement("button", { onClick: savePdf, style: { background: "#1a1a1a", color: "#f0ede6", border: "1px solid #333", padding: "12px 22px", borderRadius: "6px", fontSize: "14px", fontFamily: "Arial,sans-serif", cursor: "pointer" } }, "\uD83D\uDCC4 Save as PDF"),
